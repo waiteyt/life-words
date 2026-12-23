@@ -1,54 +1,33 @@
-// 圖卡：每個詞準備 2～4 張不同的圖，幫孩子（和大人）認出是什麼。
-// 來源順序：家長拍的照片 → 家長挑的圖 → 維基百科／維基共享資源的真實照片 → 程式畫的圖（顏色、形狀）→ 卡通（emoji）。
-// 照片在使用時才從維基媒體載入，不存放在 repo 裡。
-import { getBlob, getWordPrefs, lsGet, lsSet } from './store.js';
+// 圖卡：每個詞有哪些圖，寫在 data/cards.json，每一張都看過才放進去。
+// 沒有合適圖片的詞不會出題（hasPicture），等家長拍照後才會出現。
+//
+// cards.json 每一項的寫法：
+//   p:2e/Baby.jpg   維基共享資源的照片（2e 是檔名的 md5 前兩碼，組網址用），使用時才載入
+//   a:2346          img/pic/2346.webp，ARASAAC 兒童圖卡
+//   s:mailbox       img/own/mailbox.svg，本專案自己畫的台灣日常用品
+//   d               程式畫的顏色、形狀
+//   e               words.json 裡的 emoji（只用在真的就是那個東西的時候）
+import { getBlob, getWordPrefs, hasBlob } from './store.js';
 
-const WIKI_API = 'https://en.wikipedia.org/w/api.php';
 const COMMONS_API = 'https://commons.wikimedia.org/w/api.php';
-const CACHE_KEY = 'wikiThumbs';
 const THUMB = 640;
-
-let cache = lsGet(CACHE_KEY, {});   // 沒有預先整理的條目，執行時查到的代表圖
-let gallery = null;                 // data/images.json：維基條目 → 檔名或網址陣列
+let cardMap = null;
 const objectUrls = new Map();
 
 export async function loadGallery() {
-  if (gallery) return gallery;
-  try { gallery = await (await fetch('data/images.json')).json(); }
-  catch { gallery = {}; }
-  return gallery;
+  if (!cardMap) cardMap = await (await fetch('data/cards.json')).json();
+  return cardMap;
 }
 
-function fileUrl(name, width = 480) {
-  if (/^https?:/.test(name)) return name;
-  return `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(name)}?width=${width}`;
+function photoUrl(dir, file) {
+  const name = encodeURIComponent(file.replace(/ /g, '_').replace(/^./, c => c.toUpperCase()));
+  const base = `https://upload.wikimedia.org/wikipedia/commons/thumb/${dir[0]}/${dir}/${name}/`;
+  return base + (/\.tiff?$/i.test(file) ? `lossy-page1-500px-${name}.jpg` : `500px-${name}`);
 }
 
-export async function prefetchWiki(titles) {
-  await loadGallery();
-  const need = [...new Set(titles.filter(t => t && !(gallery[t] && gallery[t].length) && !(t in cache)))];
-  for (let i = 0; i < need.length; i += 40) {
-    const batch = need.slice(i, i + 40);
-    const params = new URLSearchParams({
-      action: 'query', format: 'json', origin: '*', redirects: '1',
-      prop: 'pageimages', piprop: 'thumbnail|name', pithumbsize: String(THUMB),
-      titles: batch.join('|'),
-    });
-    try {
-      const j = await (await fetch(`${WIKI_API}?${params}`)).json();
-      const q = j.query || {};
-      const map = {};
-      for (const t of batch) map[t] = t;
-      for (const n of q.normalized || []) for (const k in map) if (map[k] === n.from) map[k] = n.to;
-      for (const n of q.redirects || []) for (const k in map) if (map[k] === n.from) map[k] = n.to;
-      const pages = Object.values(q.pages || {});
-      for (const t of batch) {
-        const p = pages.find(p => p.title === map[t]);
-        cache[t] = p && p.thumbnail ? { u: p.thumbnail.source, f: p.pageimage } : null;
-      }
-    } catch { /* 離線時下次再試 */ }
-  }
-  lsSet(CACHE_KEY, cache);
+// 這個詞有沒有圖可以玩（家長拍的、家長挑的，或 cards.json 裡有）
+export function hasPicture(word) {
+  return !!(cardMap?.[word.id]?.length || getWordPrefs()[word.id]?.img || hasBlob(`${word.id}:photo`));
 }
 
 // ---------- 程式畫的圖 ----------
@@ -89,41 +68,70 @@ function drawnCards(word) {
   return out;
 }
 
-// emoji 只是色塊、形狀時，當不了卡通圖
-const NOT_PICTURE = new Set(['🟣', '🔴', '⚪', '⬜', '🟫', '🟩', '🟥', '🟨', '⬛', '🔷', '🔺', '▬', '⭕', '🟠', '🟡', '🟢', '🔵', '⚫', '🟤', '🩷', '🩶', '🔲', '🔳', '❔', '〰️']);
+export const cardKeys = word => (cardMap?.[word.id] || []).filter(c => c.length > 1);
 
 // 一個詞的所有圖卡（第一張是主圖）
 export async function imagesFor(word) {
   await loadGallery();
   const cards = [];
-  const seen = new Set();
-  const add = c => { const k = c.src || c.emoji; if (k && !seen.has(k)) { seen.add(k); cards.push(c); } };
   const pref = getWordPrefs()[word.id] || {};
+  const hide = new Set(pref.hideImgs || []);
   const photo = await getBlob(`${word.id}:photo`);
   if (photo) {
     if (!objectUrls.has(word.id)) objectUrls.set(word.id, URL.createObjectURL(photo));
-    add({ src: objectUrls.get(word.id), kind: 'photo' });
+    cards.push({ src: objectUrls.get(word.id), kind: 'photo' });
   }
-  if (pref.img) add({ src: pref.img, kind: 'picked', file: pref.imgFile });
-  if (word.wiki && !pref.noWiki) {
-    const g = gallery[word.wiki];
-    if (g && g.length) {
-      for (const name of g) if (!(pref.hideImgs || []).includes(name)) add({ src: fileUrl(name), kind: 'wiki', file: /^https?:/.test(name) ? null : name });
-    } else {
-      if (!(word.wiki in cache)) await prefetchWiki([word.wiki]);
-      const c = cache[word.wiki];
-      if (c) add({ src: c.u, kind: 'wiki', file: c.f });
-    }
+  if (pref.img) cards.push({ src: pref.img, kind: 'picked', file: pref.imgFile });
+  for (const c of cardMap[word.id] || []) {
+    const v = c.slice(2);
+    if (hide.has(v) || hide.has(v.slice(3))) continue;
+    if (c[0] === 'p') cards.push({ src: photoUrl(v.slice(0, 2), v.slice(3)), kind: 'wiki', file: v.slice(3), key: v });
+    else if (c[0] === 'a') cards.push({ src: `img/pic/${v}.webp`, kind: 'pic', id: v, key: v });
+    else if (c[0] === 's') cards.push({ src: `img/own/${v}.svg`, kind: 'own', key: v });
+    else if (c === 'd') cards.push(...drawnCards(word));
+    else if (c === 'e') cards.push({ emoji: word.emoji, kind: 'cartoon' });
   }
-  for (const d of drawnCards(word)) add(d);
-  if (word.emoji && !NOT_PICTURE.has(word.emoji)) add({ emoji: word.emoji, kind: 'cartoon' });
-  if (!cards.length) add({ emoji: word.emoji || '❔', kind: 'cartoon' });
+  if (!cards.length) cards.push({ emoji: '🖼️', kind: 'none' });
   return cards;
 }
 
 export async function imageFor(word) { return (await imagesFor(word))[0]; }
 
+// 離線下載用：這個詞會用到的網路圖
+export async function cardUrls(word) {
+  return (await imagesFor(word)).map(c => c.src).filter(u => u && !/^(data|blob):/.test(u)).map(u => new URL(u, location.href).href);
+}
+
+// ---------- 預先載入 ----------
+// 先把圖載好再出題：孩子看到題目時圖已經在了，載不到的圖卡直接不用。
+function loadOne(src, ms) {
+  return new Promise(resolve => {
+    const im = new Image();
+    if (/^https?:/.test(src)) im.crossOrigin = 'anonymous';
+    const t = setTimeout(() => resolve(false), ms);
+    im.onload = () => { clearTimeout(t); resolve(true); };
+    im.onerror = () => { clearTimeout(t); resolve(false); };
+    im.src = src;
+  });
+}
+const readyMap = new Map();   // 詞 id → Promise<圖卡陣列>
+export function readyCards(word, max = 4, ms = 6000) {
+  const key = word.id + ':' + max;
+  if (!readyMap.has(key)) {
+    readyMap.set(key, (async () => {
+      const cards = (await imagesFor(word)).slice(0, max);
+      const ok = await Promise.all(cards.map(c => c.src ? loadOne(c.src, ms) : true));
+      const good = cards.filter((_, i) => ok[i]);
+      if (good.length < cards.length) readyMap.delete(key);   // 有缺圖的話，下次再試一次
+      return good;       // 空陣列：這個詞現在一張圖都載不到，不要拿來出題
+    })());
+    if (readyMap.size > 80) readyMap.delete(readyMap.keys().next().value);
+  }
+  return readyMap.get(key);
+}
+
 export function forgetPhoto(wordId) {
+  for (const k of [...readyMap.keys()]) if (k.startsWith(wordId + ':')) readyMap.delete(k);
   const u = objectUrls.get(wordId);
   if (u) { URL.revokeObjectURL(u); objectUrls.delete(wordId); }
 }
@@ -144,20 +152,25 @@ export async function searchCommons(query, limit = 12) {
 }
 
 export function sourceLink(img) {
-  if (!img || !img.file) return null;
+  if (!img?.file) return img?.kind === 'pic' ? `https://arasaac.org/pictograms/en/${img.id}/` : null;
   return 'https://commons.wikimedia.org/wiki/File:' + encodeURIComponent(img.file.replace(/ /g, '_'));
 }
 
 // 把一張圖卡放進容器
-export function renderImage(el, img, word) {
+export function renderImage(el, img, word, { lazy = false } = {}) {
   el.textContent = '';
   el.dataset.kind = img.kind || '';
   if (img.src) {
     const im = new Image();
+    if (/^https?:/.test(img.src)) im.crossOrigin = 'anonymous';   // 讓離線快取看得到載入成功或失敗
     im.alt = word ? word.zh : '';
     im.decoding = 'async';
+    im.draggable = false;
+    if (lazy) im.loading = 'lazy';
+    // 很長或很扁的圖（鉛筆、長頸鹿、火車）整張顯示，不要裁掉
+    im.onload = () => { const r = im.naturalWidth / im.naturalHeight; if (r > 1.6 || r < 0.62) im.classList.add('whole'); };
+    im.onerror = () => { el.textContent = ''; el.append(emojiNode('🖼️')); };
     im.src = img.src;
-    im.onerror = () => { el.textContent = ''; el.append(emojiNode(word && !NOT_PICTURE.has(word.emoji) ? word.emoji : '🖼️')); };
     el.append(im);
   } else {
     el.append(emojiNode(img.emoji));

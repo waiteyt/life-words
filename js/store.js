@@ -52,6 +52,11 @@ export function recordAnswer(wordId, mode, ok) {
   return p;
 }
 
+// 貼紙簿：任何一種玩法答對過，就有那張貼紙
+export function hasSticker(id, prog = getProgress()) {
+  return (prog[id + ':say']?.ok || 0) + (prog[id + ':tap']?.ok || 0) > 0;
+}
+
 // 每個詞的家長調整：隱藏、指定圖片、台語修正
 export function getWordPrefs() { return lsGet('wordPrefs', {}); }
 export function setWordPref(id, patch) {
@@ -74,19 +79,30 @@ function db() {
         d.createObjectStore('customWords', { keyPath: 'id' });
         d.createObjectStore('blobs');          // key: `${wordId}:photo` / `${wordId}:rec:zh` / `${wordId}:rec:tw`
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const d = req.result;
+        // iPad 切到別的 App 再回來，系統可能會關掉資料庫；下次用到時重新打開
+        d.onclose = d.onversionchange = () => { try { d.close(); } catch {} dbPromise = null; };
+        resolve(d);
+      };
       req.onerror = () => reject(req.error);
     });
+    dbPromise.catch(() => { dbPromise = null; });
   }
   return dbPromise;
 }
 function tx(store, mode, fn) {
-  return db().then(d => new Promise((resolve, reject) => {
-    const t = d.transaction(store, mode);
+  const work = db().then(d => new Promise((resolve, reject) => {
+    let t;
+    try { t = d.transaction(store, mode); }
+    catch (e) { dbPromise = null; throw e; }
     const req = fn(t.objectStore(store));
     t.oncomplete = () => resolve(req ? req.result : undefined);
-    t.onerror = () => reject(t.error);
+    t.onerror = t.onabort = () => reject(t.error);
   }));
+  // Safari 偶爾會完全不回應：讀取最多等 4 秒，不要讓遊戲卡住
+  if (mode !== 'readonly') return work;
+  return Promise.race([work, new Promise((_, no) => setTimeout(() => { dbPromise = null; no(new Error('資料庫沒有回應')); }, 4000))]);
 }
 
 export async function listCustomWords() {
@@ -98,13 +114,21 @@ export async function deleteCustomWord(id) {
   await tx('customWords', 'readwrite', s => s.delete(id));
   for (const k of ['photo', 'rec:zh', 'rec:tw', 'rec:en']) await deleteBlob(`${id}:${k}`);
 }
+// 記住有哪些照片和錄音：大部分的詞都沒有，直接回答就好，不用每題都去查資料庫
+let blobKeys = null;
 export async function getBlob(key) {
+  if (blobKeys && !blobKeys.has(key)) return undefined;
   try { return await tx('blobs', 'readonly', s => s.get(key)); } catch { return undefined; }
 }
-export function putBlob(key, blob) { return tx('blobs', 'readwrite', s => s.put(blob, key)); }
-export function deleteBlob(key) { return tx('blobs', 'readwrite', s => s.delete(key)).catch(() => {}); }
+export const hasBlob = key => !!blobKeys?.has(key);
+export async function putBlob(key, blob) { await tx('blobs', 'readwrite', s => s.put(blob, key)); blobKeys?.add(key); }
+export function deleteBlob(key) { blobKeys?.delete(key); return tx('blobs', 'readwrite', s => s.delete(key)).catch(() => {}); }
 export async function listBlobKeys() {
-  try { return await tx('blobs', 'readonly', s => s.getAllKeys()) || []; } catch { return []; }
+  try {
+    const keys = await tx('blobs', 'readonly', s => s.getAllKeys()) || [];
+    blobKeys = new Set(keys);
+    return keys;
+  } catch { return []; }
 }
 
 // ---- 備份與還原 ----

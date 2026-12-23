@@ -12,6 +12,9 @@
 import argparse, csv, json, re, subprocess, sys, unicodedata
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apply_overrides import apply_zhuyin
+
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / 'data' / 'src'
 OUT = ROOT / 'data' / 'words.json'
@@ -216,6 +219,7 @@ def main():
         seen.add(w['zh'])
         w['id'] = 'w%04d' % (i + 1)
     build_zhuyin(words, a.moedict)
+    apply_zhuyin(words)
     stats = build_taigi(words, a.taigi)
     apply_sutian(words)
     for c in cats:

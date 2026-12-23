@@ -1,17 +1,21 @@
 // 家長區：設定、詞庫管理、新增我們家的東西、進度與備份
-import { state, esc, toast, renderHome, loadData } from './app.js';
+import { state, esc, toast, renderHome, loadData, newView, activePool } from './app.js';
 import {
   getSettings, saveSettings, getProgress, getWordPrefs, setWordPref,
   saveCustomWord, deleteCustomWord, putBlob, deleteBlob, exportBackup, importBackup,
 } from './store.js';
-import { say, listVoices, tts, recordClip } from './speech.js';
-import { imageFor, imagesFor, renderImage, searchCommons, prefetchWiki, forgetPhoto, sourceLink } from './images.js';
+import { say, stopAll, listVoices, pickVoice, tts, recordClip } from './speech.js';
+import { imageFor, imagesFor, renderImage, searchCommons, forgetPhoto, sourceLink, hasPicture } from './images.js';
+import { downloadAll, offlineStatus, isStandalone, isIOS } from './offline.js';
 
 const app = document.getElementById('app');
 let tab = 'settings';
+let download = null;     // 進行中的離線下載
 
 export function openParent(which) {
   if (which) tab = which;
+  download?.stop();
+  newView('parent');
   window.scrollTo(0, 0);
   app.innerHTML = `
     <section class="parent">
@@ -20,15 +24,15 @@ export function openParent(which) {
         <button class="secondary" id="close">回到遊戲</button>
       </header>
       <nav class="tabs" role="tablist">
-        ${[['settings', '設定'], ['words', '詞庫'], ['add', '新增我們家的東西'], ['progress', '進度與備份']]
+        ${[['settings', '設定'], ['words', '詞庫'], ['add', '新增我們家的東西'], ['device', 'iPad 與離線'], ['progress', '進度與備份']]
           .map(([k, n]) => `<button role="tab" class="tab ${tab === k ? 'on' : ''}" data-tab="${k}" aria-selected="${tab === k}">${n}</button>`).join('')}
       </nav>
       <div class="panel" id="panel"></div>
     </section>`;
-  document.getElementById('close').onclick = renderHome;
+  document.getElementById('close').onclick = () => { download?.stop(); renderHome(); };
   app.querySelectorAll('.tab').forEach(b => b.onclick = () => openParent(b.dataset.tab));
   const panel = document.getElementById('panel');
-  ({ settings: renderSettings, words: renderWords, add: renderAdd, progress: renderProgress })[tab](panel);
+  ({ settings: renderSettings, words: renderWords, add: renderAdd, device: renderDevice, progress: renderProgress })[tab](panel);
 }
 
 // ---------- 設定 ----------
@@ -61,18 +65,19 @@ function renderSettings(panel) {
         <input type="range" id="rate" min="0.6" max="1.1" step="0.05" value="${s.rate}">
       </fieldset>
       <fieldset><legend>中文語音</legend>
-        <select id="zhVoice"><option value="">自動挑選</option>${zhVoices.map(v => `<option ${s.zhVoice === v.name ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>
+        <select id="zhVoice"><option value="">自動挑選${pickVoice('zh') ? `（${esc(pickVoice('zh').name)}）` : ''}</option>${zhVoices.map(v => `<option ${s.zhVoice === v.name ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>
         <button class="secondary small" id="testZh">試聽</button>
-        ${zhVoices.length ? '' : '<p class="hint warn">這台裝置沒有找到台灣中文語音，請到系統設定加裝「中文（台灣）」語音。</p>'}
+        ${zhVoices.length ? '' : '<p class="hint warn">這台裝置沒有找到台灣中文語音，請到「設定 → 輔助使用 → 朗讀內容 → 聲音」加裝「中文（台灣）」語音。</p>'}
       </fieldset>
       <fieldset><legend>英文語音</legend>
-        <select id="enVoice"><option value="">自動挑選</option>${enVoices.map(v => `<option ${s.enVoice === v.name ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>
+        <select id="enVoice"><option value="">自動挑選${pickVoice('en') ? `（${esc(pickVoice('en').name)}）` : ''}</option>${enVoices.map(v => `<option ${s.enVoice === v.name ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>
         <button class="secondary small" id="testEn">試聽</button>
         ${enVoices.length ? '' : '<p class="hint warn">這台裝置沒有英文語音，所以不會用英文出題。Windows 可到「設定 → 時間與語言 → 語音」加裝「English (United States)」；手機和平板通常已內建。</p>'}
+        <p class="hint">想要更自然的聲音：在 iPad「設定 → 輔助使用 → 朗讀內容 → 聲音」下載「優化音質」或「高品質」的版本，回來就會自動用它。</p>
       </fieldset>
       <fieldset><legend>台語錄音</legend>
         <button class="secondary small" id="testTw">試聽「西瓜」</button>
-        <p class="hint">台語錄音來自教育部《臺灣台語常用詞辭典》。聽不到的話，可以在「詞庫」裡自己錄。</p>
+        <p class="hint">台語錄音來自教育部《臺灣台語常用詞辭典》。想讓孩子聽到家人的聲音，可以在「詞庫」裡自己錄。</p>
       </fieldset>
     </div>`;
   const save = () => saveSettings(s);
@@ -82,8 +87,8 @@ function renderSettings(panel) {
   panel.querySelector('#rate').oninput = e => { s.rate = Number(e.target.value); save(); };
   panel.querySelector('#zhVoice').onchange = e => { s.zhVoice = e.target.value; save(); };
   panel.querySelector('#enVoice').onchange = e => { s.enVoice = e.target.value; save(); };
-  panel.querySelector('#testZh').onclick = () => tts('這是軌跡球', 'zh');
-  panel.querySelector('#testEn').onclick = () => tts('This is a trackball', 'en');
+  panel.querySelector('#testZh').onclick = () => { stopAll(); tts('這是軌跡球', 'zh'); };
+  panel.querySelector('#testEn').onclick = () => { stopAll(); tts('This is a trackball', 'en'); };
   panel.querySelector('#testTw').onclick = async () => {
     const w = state.words.find(x => x.zh === '西瓜');
     const ok = w && await say(w, 'tw');
@@ -99,9 +104,9 @@ function renderWords(panel) {
   panel.innerHTML = `
     <div class="word-tools">
       <input type="search" id="q" placeholder="搜尋中文或英文" value="${esc(wordFilter.q)}">
-      <select id="cat"><option value="">全部分類</option>${state.categories.map(c => `<option value="${esc(c.id)}" ${wordFilter.cat === c.id ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('')}</select>
+      <select id="cat"><option value="">全部分類</option><option value="nopic" ${wordFilter.cat === 'nopic' ? 'selected' : ''}>📷 等你拍照的（${state.words.filter(w => !hasPicture(w)).length}）</option>${state.categories.map(c => `<option value="${esc(c.id)}" ${wordFilter.cat === c.id ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('')}</select>
     </div>
-    <p class="hint">點圖片可以換圖；錄音會蓋過電腦語音，讓孩子聽到家人的聲音。</p>
+    <p class="hint">「等你拍照的」是還沒有合適圖片的詞（例如叔叔、阿姨、親子館），拍一張照片後就會出題。點圖片可以換圖；錄音會蓋過電腦語音，讓孩子聽到家人的聲音。</p>
     <div class="word-list" id="list"></div>
     <div class="pager" id="pager"></div>`;
   const q = panel.querySelector('#q'), cat = panel.querySelector('#cat');
@@ -113,7 +118,7 @@ function renderWords(panel) {
 function filteredWords() {
   const q = wordFilter.q.toLowerCase();
   return state.words.filter(w =>
-    (!wordFilter.cat || w.cat === wordFilter.cat) &&
+    (!wordFilter.cat || (wordFilter.cat === 'nopic' ? !hasPicture(w) : w.cat === wordFilter.cat)) &&
     (!q || w.zh.includes(q) || (w.en || '').toLowerCase().includes(q) || (w.tw && w.tw.han.includes(q))));
 }
 
@@ -132,7 +137,7 @@ async function drawList(panel) {
       <button class="thumb sticker" data-act="img" aria-label="換圖"><figure></figure></button>
       <div class="word-info">
         <div class="wz">${esc(w.zh)} <small>${esc(w.zhuyin || '')}</small></div>
-        <div class="we">${esc(w.en || '')}</div>
+        <div class="we">${esc(w.en || '')}${hasPicture(w) ? '' : ' <span class="badge">還沒有圖，不會出題</span>'}</div>
         <div class="wt">${w.tw ? `台：${esc(w.tw.han)} ${esc(w.tw.lo || '')}${w.tw.sid ? ' 🔈' : ''}${w.tw.src === 'auto' ? ' <span class="badge">辭典對照</span>' : ''}` : '<span class="muted">沒有台語</span>'}</div>
       </div>
       <div class="word-acts">
@@ -157,10 +162,11 @@ async function drawList(panel) {
     const w = state.byId.get(row.dataset.id);
     row.querySelectorAll('[data-act]').forEach(b => b.onclick = () => wordAction(w, b.dataset.act, panel));
   });
-  await prefetchWiki(items.map(w => w.wiki).filter(Boolean));
   for (const row of list.querySelectorAll('.word-row')) {
     const w = state.byId.get(row.dataset.id);
-    renderImage(row.querySelector('figure'), await imageFor(w), w);
+    const card = await imageFor(w);
+    if (!row.isConnected) return;       // 已經換頁或改搜尋條件
+    renderImage(row.querySelector('figure'), card, w, { lazy: true });
   }
 }
 
@@ -256,7 +262,7 @@ function imageDialog(w, after) {
     <p class="hint">遊戲會顯示下面這些圖卡（第一張是主圖）。認不出來的圖，按 ✕ 拿掉。</p>
     <div class="card-row" id="cards"></div>
     <div class="img-actions">
-      <label class="primary file-btn">📷 拍照或選照片<input type="file" accept="image/*" capture="environment" id="file" hidden></label>
+      <label class="primary file-btn">📷 拍照或選照片<input type="file" accept="image/*" id="file" hidden></label>
       <button class="secondary" id="reset">還原預設圖</button>
     </div>
     <form class="search-row" id="sform"><input id="sq" value="${esc(w.en || w.zh)}"><button class="secondary">搜尋其他照片</button></form>
@@ -267,7 +273,8 @@ function imageDialog(w, after) {
     renderImage(d.querySelector('#now'), img, w);
     const link = sourceLink(img);
     d.querySelector('#src').innerHTML = img.kind === 'photo' ? '這是你拍的照片（只存在這台裝置）'
-      : link ? `圖片來源：<a href="${link}" target="_blank" rel="noopener">維基共享資源</a>` : img.kind === 'drawn' ? '程式畫的圖' : '目前顯示卡通圖';
+      : link ? `圖片來源：<a href="${link}" target="_blank" rel="noopener">${img.kind === 'pic' ? 'ARASAAC 兒童圖卡' : '維基共享資源'}</a>`
+        : { drawn: '程式畫的圖', own: '這個遊戲自己畫的圖', none: '還沒有合適的圖，所以不會出題。拍一張照片就會出現' }[img.kind] || '目前顯示卡通圖';
     const row = d.querySelector('#cards');
     row.textContent = '';
     for (const c of await imagesFor(w)) {
@@ -277,12 +284,12 @@ function imageDialog(w, after) {
       f.className = 'sticker';
       renderImage(f, c, w);
       box.append(f);
-      if (c.kind === 'wiki' && c.file) {
+      if (c.key) {
         const x = document.createElement('button');
         x.className = 'small'; x.type = 'button'; x.textContent = '✕'; x.setAttribute('aria-label', '拿掉這張');
         x.onclick = () => {
           const hide = new Set(getWordPrefs()[w.id]?.hideImgs || []);
-          hide.add(c.file);
+          hide.add(c.key);
           setWordPref(w.id, { hideImgs: [...hide] });
           showNow();
         };
@@ -351,7 +358,7 @@ function renderAdd(panel) {
       <p class="hint">家裡、車上、爸爸媽媽工作用的東西，拍下來就能變成題目。照片和錄音只存在這台裝置，不會上傳。</p>
       <div class="add-photo">
         <figure class="sticker" id="preview"><span class="emoji">📷</span></figure>
-        <label class="primary file-btn">拍照或選照片<input type="file" accept="image/*" capture="environment" id="photo" hidden></label>
+        <label class="primary file-btn">拍照或選照片<input type="file" accept="image/*" id="photo" hidden></label>
       </div>
       <label>中文名稱 <input id="zh" required placeholder="例：簡報筆"></label>
       <label>英文名稱 <input id="en" placeholder="例：presentation clicker"></label>
@@ -403,6 +410,61 @@ function renderAdd(panel) {
   });
 }
 
+// ---------- iPad 與離線 ----------
+function renderDevice(panel) {
+  const installed = isStandalone();
+  panel.innerHTML = `
+    <h2 class="sub">放到主畫面</h2>
+    ${installed ? '<p class="hint">已經是從主畫面打開的了，全螢幕、進度也不會被系統清掉。</p>' : `
+      ${isIOS() ? '<p class="hint warn">現在是在 Safari 裡玩。超過 7 天沒打開，iPad 可能會清掉進度、照片和錄音，建議放到主畫面。</p>' : ''}
+      <ol class="steps">
+        <li>用 iPad 的 Safari 打開這個網頁</li>
+        <li>點網址列旁邊的「分享」按鈕（方框加向上箭頭）</li>
+        <li>選「加入主畫面」，再按「加入」</li>
+      </ol>
+      <p class="hint">主畫面的版本和 Safari 的進度是分開存的。已經玩過的話，先到「進度與備份」下載備份，再從主畫面打開、還原備份。</p>`}
+    <h2 class="sub">沒有網路也能玩</h2>
+    <p class="hint">把圖片和台語錄音先存到這台裝置。請在 Wi-Fi 下進行，下載時讓這個畫面開著。中途停下來沒關係，下次會接著下載。</p>
+    <div class="dlg-acts">
+      <button class="primary" data-dl="1">下載常見的</button>
+      <button class="secondary" data-dl="all">下載全部</button>
+      <button class="secondary" id="dlStop" hidden>先停下來</button>
+    </div>
+    <div class="bar" id="bar" hidden><i></i></div>
+    <p class="hint" id="dlMsg" role="status">正在看已經存了多少…</p>
+    <h2 class="sub">聽不到聲音</h2>
+    <ol class="steps">
+      <li>按 iPad 側邊的音量鍵，把聲音調大</li>
+      <li>看看是不是連到藍牙耳機或喇叭</li>
+      <li>把遊戲完全關掉再打開一次</li>
+    </ol>
+    <h2 class="sub">麥克風沒反應</h2>
+    <p class="hint">第一次按「說說看」時要選「允許」。如果按到不允許，到 iPad「設定 → App → Safari → 麥克風」改成「允許」。不開麥克風也能玩：說出來以後按「聽答案」。</p>`;
+  const base = levels => activePool({ levels, cats: [] });
+  const msg = panel.querySelector('#dlMsg'), bar = panel.querySelector('#bar'), stopBtn = panel.querySelector('#dlStop');
+  const btns = panel.querySelectorAll('[data-dl]');
+  const showStatus = async (lead = '') => {
+    if (!('caches' in window)) { msg.textContent = '這個瀏覽器不能存離線資料。'; btns.forEach(b => { b.disabled = true; }); return; }
+    const [a, b] = await Promise.all([offlineStatus(base([1])), offlineStatus(base([1, 2]))]);
+    msg.textContent = `${lead}常見的存了 ${a.done} / ${a.total} 個檔案，全部存了 ${b.done} / ${b.total} 個。`;
+  };
+  showStatus();
+  btns.forEach(b => b.onclick = async () => {
+    const ctl = new AbortController();
+    download = { stop: () => ctl.abort() };
+    btns.forEach(x => { x.disabled = true; }); stopBtn.hidden = bar.hidden = false;
+    msg.textContent = '準備中…';
+    const r = await downloadAll(base(b.dataset.dl === 'all' ? [1, 2] : [1]), p => {
+      bar.firstElementChild.style.width = `${p.done / p.total * 100}%`;
+      msg.textContent = `${p.done} / ${p.total}${p.failed ? `，${p.failed} 個沒下載到` : ''}`;
+    }, ctl.signal);
+    download = null;
+    btns.forEach(x => { x.disabled = false; }); stopBtn.hidden = bar.hidden = true;
+    showStatus(r.stopped ? '先停在這裡。' : r.failed ? `有 ${r.failed} 個沒下載到，再按一次會補齊。` : '下載好了，沒網路也能玩。');
+  });
+  stopBtn.onclick = () => download?.stop();
+}
+
 // ---------- 進度與備份 ----------
 function renderProgress(panel) {
   const prog = getProgress();
@@ -429,13 +491,21 @@ function renderProgress(panel) {
       <label class="secondary file-btn">還原備份<input type="file" accept="application/json,.json" id="imp" hidden></label>
     </div>
     <h2 class="sub">資料來源</h2>
-    <p class="hint">注音：教育部《重編國語辭典修訂本》（萌典整理）。台語：教育部《臺灣台語常用詞辭典》（CC BY-ND 3.0 TW，ChhoeTaigi 整理）。照片：維基百科與維基共享資源，各圖授權見圖片來源頁。</p>`;
+    <p class="hint">注音：教育部《重編國語辭典修訂本》（萌典整理）。台語：教育部《臺灣台語常用詞辭典》（CC BY-ND 3.0 TW，ChhoeTaigi 整理）。台語錄音同樣來自該辭典，未經修改。照片：維基共享資源，各圖作者與授權，在「詞庫」點圖片就能找到來源頁。兒童圖卡：作者 Sergio Palao，來源 ARASAAC（https://arasaac.org），阿拉貢自治區政府所有，CC BY-NC-SA 4.0，只能用在非商業用途。</p>`;
   panel.querySelector('#exp').onclick = async () => {
     const data = await exportBackup();
+    const d = new Date(), day = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+    const file = new File([JSON.stringify(data)], `生活認知卡備份-${day}.json`, { type: 'application/json' });
+    // iPad：用分享選單，可以「儲存到檔案」或傳給自己
+    if (isIOS() && navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return; }
+      catch (e) { if (e.name === 'AbortError') return; }
+    }
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
-    a.download = `生活認知卡備份-${new Date().toISOString().slice(0, 10)}.json`;
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   };
   panel.querySelector('#imp').onchange = async e => {
     const f = e.target.files[0]; if (!f) return;
